@@ -9,6 +9,45 @@
 import fs from "node:fs";
 import path from "node:path";
 import { transformDeclarations, extractVarNames } from "./transformCode.js";
+import { transformImports } from "./transformImports.js";
+
+Bun.plugin({
+  name: "bunbook-virtual-modules",
+  setup(builder) {
+    builder.onLoad(
+      { filter: /.*/, namespace: "bunbook" },
+      ({ path: modulePath }) => {
+        console.error("[onLoad]", modulePath);
+
+        const module = virtualModules.get(modulePath);
+
+        if (!module) {
+          throw new Error(`Unknown virtual module: ${modulePath}`);
+        }
+
+        const source = fs.readFileSync(module.file, "utf8");
+
+        const contents = transformImports(source, specifier => {
+          const isLocal =
+            specifier.startsWith("./") ||
+            specifier.startsWith("../") ||
+            path.isAbsolute(specifier);
+
+          if (!isLocal) return specifier;
+
+          const dependency = Bun.resolveSync(specifier, path.dirname(module.file));
+          const version = module.dependencies.get(dependency);
+
+          if (version === undefined) return specifier;
+
+          return `bunbook:${dependency}@${version}`;
+        }, module.file);
+
+        return { contents, loader: "ts" };
+      }
+    );
+  },
+});
 
 const EVAL_START = "___EVAL_START___";
 const EVAL_END = "___EVAL_END___";
@@ -18,6 +57,12 @@ const DISPLAY_END = "___END_DISPLAY___";
 const PLOTLY_FALLBACK_HTML = `<p style="color:#888;font-size:13px">Plotly chart — install <a href="https://marketplace.visualstudio.com/items?itemName=DavidBuezas.bunbook">BunBook</a> in VS Code to view interactive plots.</p>`;
 
 const transpiler = new Bun.Transpiler({ loader: "ts" });
+
+interface VirtualModule {
+  file: string;
+  dependencies: Map<string, string>;
+}
+const virtualModules = new Map<string, VirtualModule>();
 
 // Write a display payload to stdout using the marker protocol.
 // payload: { items: [{ mime: string, data: string }] }
@@ -77,18 +122,22 @@ display.plotly = (data: any[], layout?: any, config?: any) => {
 
 // Resolve a module specifier to an absolute path from the notebook's cwd.
 function resolveImportPath(specifier: string): string {
+  let resolved: string;
+
   try {
-    const resolved = Bun.resolveSync(specifier, process.cwd());
-
-    const isLocal = specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier);
-
-    if (!isLocal) return resolved;
-
-    const { mtimeMs } = fs.statSync(resolved);
-    return `${resolved}?v=${mtimeMs}`;
+    resolved = Bun.resolveSync(specifier, process.cwd());
   } catch {
     return specifier;
   }
+
+  const isLocal =
+    specifier.startsWith("./") ||
+    specifier.startsWith("../") ||
+    path.isAbsolute(specifier);
+
+  if (!isLocal) return resolved;
+
+  return registerModule(resolved);
 }
 
 // Replace import.meta references which are not valid in eval context.
@@ -157,6 +206,82 @@ async function processQueue() {
     await processCode(code);
   }
   processing = false;
+}
+
+function scanDependencies(file: string, visited = new Map<string, string[]>()): Map<string, string[]> {
+  if (visited.has(file)) return visited;
+
+  const dependencies: string[] = [];
+  visited.set(file, dependencies);
+
+  const source = fs.readFileSync(file, "utf8");
+
+  for (const { path: specifier } of transpiler.scanImports(source)) {
+    const isLocal =
+      specifier.startsWith("./") ||
+      specifier.startsWith("../") ||
+      path.isAbsolute(specifier);
+
+    if (!isLocal) continue;
+
+    const resolved = Bun.resolveSync(specifier, path.dirname(file));
+
+    dependencies.push(resolved);
+    scanDependencies(resolved, visited);
+  }
+
+  return visited;
+}
+
+function getReachableModules(file: string, graph: Map<string, string[]>, visited = new Set<string>()): Set<string> {
+  if (visited.has(file)) return visited;
+
+  visited.add(file);
+
+  for (const dependency of graph.get(file) ?? []) {
+    getReachableModules(dependency, graph, visited);
+  }
+
+  return visited;
+}
+
+function getModuleVersions(file: string): Map<string, string> {
+  const graph = scanDependencies(file);
+  const versions = new Map<string, string>();
+
+  const timestamps = new Map(
+    [...graph.keys()].map((file) => [
+      file,
+      fs.statSync(file).mtimeMs,
+    ])
+  );
+
+  for (const file of graph.keys()) {
+    const fingerprint = [...getReachableModules(file, graph)]
+      .sort()
+      .map((file) => [file, timestamps.get(file)]);
+
+    versions.set(file, Bun.hash(JSON.stringify(fingerprint)).toString(16));
+  }
+
+  return versions;
+}
+
+function registerModule(file: string): string {
+  const versions = getModuleVersions(file);
+
+  for (const [moduleFile, version] of versions) {
+    const id = `${moduleFile}@${version}`;
+
+    if (virtualModules.has(id)) continue;
+
+    virtualModules.set(id, {
+      file: moduleFile,
+      dependencies: versions,
+    });
+  }
+
+  return `bunbook:${file}@${versions.get(file)}`;
 }
 
 process.stdin.setEncoding("utf-8");

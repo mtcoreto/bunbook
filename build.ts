@@ -39,13 +39,25 @@ async function build() {
     naming: "transformCode.js",
   });
 
-  // Clean up stale file that Bun would prefer over .js
+  // Bundle transformImports with the TypeScript compiler API
+  const transformImports = await Bun.build({
+    entrypoints: ["src/transformImports.ts"],
+    outdir: "out",
+    format: "esm",
+    target: "node",
+    sourcemap: production ? "none" : "linked",
+    minify: production,
+    naming: "transformImports.js",
+  });
+
+  // Clean up stale files that Bun would prefer over .js
   try { unlinkSync("out/transformCode.ts"); } catch {}
+  try { unlinkSync("out/transformImports.ts"); } catch {}
 
   // Copy worker.ts as-is (Bun runs it directly, no bundling needed)
   await Bun.write("out/worker.ts", Bun.file("src/worker.ts"));
 
-  const results = [extension, renderer, transformCode];
+  const results = [extension, renderer, transformCode, transformImports];
   const errors = results.flatMap((r) =>
     r.logs.filter((l) => l.level === "error")
   );
