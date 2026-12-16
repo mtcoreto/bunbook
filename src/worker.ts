@@ -6,6 +6,8 @@
 // to var (which persists on globalThis in indirect eval) and use Bun.Transpiler
 // to convert TypeScript to JavaScript before eval.
 
+import fs from "node:fs";
+import path from "node:path";
 import { transformDeclarations, extractVarNames } from "./transformCode.js";
 
 const EVAL_START = "___EVAL_START___";
@@ -76,7 +78,14 @@ display.plotly = (data: any[], layout?: any, config?: any) => {
 // Resolve a module specifier to an absolute path from the notebook's cwd.
 function resolveImportPath(specifier: string): string {
   try {
-    return Bun.resolveSync(specifier, process.cwd());
+    const resolved = Bun.resolveSync(specifier, process.cwd());
+
+    const isLocal = specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier);
+
+    if (!isLocal) return resolved;
+
+    const { mtimeMs } = fs.statSync(resolved);
+    return `${resolved}?v=${mtimeMs}`;
   } catch {
     return specifier;
   }
